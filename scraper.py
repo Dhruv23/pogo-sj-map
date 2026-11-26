@@ -52,7 +52,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 
   <style>
     html, body {
@@ -506,7 +506,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </div>
 
 {% raw %}
-<script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 /* ---------------- MAP ---------------- */
 let map = L.map('map', {
@@ -518,23 +518,22 @@ let map = L.map('map', {
 
 L.control.zoom({ position: 'bottomright' }).addTo(map);
 
-/* ---------------- TILES ---------------- */
-const lightLayer = L.tileLayer(
-  "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png",
-  {
-    maxZoom: 20,
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>',
-    subdomains: 'abcd'
-  }
-);
-const darkLayer = L.tileLayer(
-  "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
-  {
-    maxZoom: 20,
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>',
-    subdomains: 'abcd'
-  }
-);
+/* ---------------- TILES ----------------
+   CARTO basemaps now require an API key (unauthenticated requests get an
+   "API KEY REQUIRED" placeholder tile), so use Esri's keyless Canvas tiles.
+   Native tiles stop at z16; Leaflet upscales beyond that. */
+const ESRI_CANVAS = "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/";
+const ESRI_ATTRIB = 'Tiles &copy; <a href="https://www.esri.com/">Esri</a> &mdash; Esri, HERE, Garmin, &copy; OpenStreetMap contributors';
+function esriCanvas(style) {
+  const opts = { maxZoom: 20, maxNativeZoom: 16 };
+  return L.layerGroup([
+    L.tileLayer(ESRI_CANVAS + "World_" + style + "_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+      Object.assign({ attribution: ESRI_ATTRIB }, opts)),
+    L.tileLayer(ESRI_CANVAS + "World_" + style + "_Gray_Reference/MapServer/tile/{z}/{y}/{x}", opts)
+  ]);
+}
+const lightLayer = esriCanvas("Light");
+const darkLayer = esriCanvas("Dark");
 
 let isDark = false;
 lightLayer.addTo(map);
@@ -1068,32 +1067,32 @@ def extract_data(message):
 
         lat, lon = map(float, coord_match.groups())
 
-        time_match = re.search(r'End: ([0-9:APM ]+)', description)
-        if not time_match:
-            return None
-
         msg_timestamp = message.get("timestamp")
         if not msg_timestamp:
             return None
 
-        dt_utc = datetime.datetime.fromisoformat(msg_timestamp)
-        now = datetime.datetime.now(local_tz)
+        msg_dt = datetime.datetime.fromisoformat(msg_timestamp).astimezone(local_tz)
 
-        duration_match = re.search(r'\*\*(?:(\d+)m\s*)?(?:(\d+)s)?\*\*', description)
-        if duration_match:
+        # Prefer the absolute "End: h:mm:ss AM/PM" time. The "(**26m 35s**)"
+        # countdown is computed when the alert is generated, but Discord
+        # delivery lags by up to ~30s, so timestamp + duration runs late.
+        expire_dt = None
+        time_match = re.search(r'End: (\d{1,2}:\d{2}:\d{2} [AP]M)', description)
+        if time_match:
+            end_t = datetime.datetime.strptime(time_match.group(1), "%I:%M:%S %p").time()
+            expire_dt = local_tz.localize(datetime.datetime.combine(msg_dt.date(), end_t))
+            # Handle spawns that cross midnight relative to the message time.
+            if expire_dt - msg_dt < datetime.timedelta(hours=-12):
+                expire_dt += datetime.timedelta(days=1)
+            elif expire_dt - msg_dt > datetime.timedelta(hours=12):
+                expire_dt -= datetime.timedelta(days=1)
+        else:
+            duration_match = re.search(r'\*\*(?:(\d+)m\s*)?(\d+)s\*\*', description)
+            if not duration_match:
+                return None
             mins = int(duration_match.group(1) or 0)
             secs = int(duration_match.group(2) or 0)
-            expire_dt = dt_utc + datetime.timedelta(minutes=mins, seconds=secs)
-            expire_dt = expire_dt.astimezone(local_tz)
-        else:
-            time_str = time_match.group(1).strip()
-            expire_dt = datetime.datetime.strptime(time_str, "%I:%M:%S %p").replace(
-                year=now.year, month=now.month, day=now.day
-            )
-            expire_dt = local_tz.localize(expire_dt)
-            diff = expire_dt - now
-            if datetime.timedelta(hours=23, minutes=59) < diff < datetime.timedelta(hours=24, minutes=1):
-                expire_dt -= datetime.timedelta(days=1)
+            expire_dt = msg_dt + datetime.timedelta(minutes=mins, seconds=secs)
 
         sprite_path = download_sprite(name)
 
@@ -1165,5 +1164,10 @@ def update_spawns():
 
 
 if __name__ == '__main__':
-    print("🌍 Open https://localhost:5000 in your browser")
-    app.run(ssl_context=('localhost.pem', 'localhost-key.pem'))
+    # Not 5000: macOS AirPlay Receiver owns *:5000, so https://localhost:5000
+    # resolves to ::1 and hits AirPlay (ERR_SSL_PROTOCOL_ERROR).
+    # Use "localhost" (not 127.0.0.1): the mkcert cert only covers localhost,
+    # and geolocation needs a page without certificate errors.
+    port = int(os.getenv("LOCAL_PORT", "5050"))
+    print(f"🌍 Open https://localhost:{port} in your browser")
+    app.run(host="localhost", port=port, ssl_context=('localhost.pem', 'localhost-key.pem'))
