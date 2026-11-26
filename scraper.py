@@ -130,6 +130,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       font-size: 20px;
     }
 
+    /* Location status toast */
+    .loc-status {
+      display: none;
+      position: fixed;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 9999;
+      max-width: calc(100vw - 32px);
+      padding: 8px 14px;
+      border-radius: 12px;
+      font-size: 13px;
+      background: rgba(30,30,30,0.8);
+      color: #fff;
+      backdrop-filter: blur(18px);
+      text-align: center;
+    }
+
     /* Pulsing location dot */
     .pulse-dot {
       width: 16px;
@@ -435,6 +453,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <div class="mode-toggle" id="modeToggle">
   <span id="lightLabel" class="mode-active">Light</span> / <span id="darkLabel">Dark</span>
 </div>
+
+<div id="locStatus" class="loc-status"></div>
 
 <div class="compass-btn" id="compassBtn">🧭</div>
 <div class="recenter-btn" id="recenterBtn">⌖</div>
@@ -885,33 +905,63 @@ function processSpawns(spawns) {
   renderSpawns();
 }
 
+/* ---------------- USER LOCATION (watchPosition) ----------------
+   Spawn fetching no longer waits on geolocation. Laptops have no GPS, so a
+   high-accuracy fix can exceed a short timeout; we watch continuously with a
+   generous timeout and fall back to low accuracy, surfacing errors on-screen. */
+const locStatusEl = document.getElementById("locStatus");
+let geoWatchId = null;
+let usingHighAccuracy = true;
+
+function showLocStatus(msg) {
+  if (!locStatusEl) return;
+  locStatusEl.textContent = msg || "";
+  locStatusEl.style.display = msg ? "block" : "none";
+}
+
+function onPosition(pos) {
+  lastUserLat = pos.coords.latitude;
+  lastUserLon = pos.coords.longitude;
+  showLocStatus("");
+  if (!userMarker) {
+    userMarker = L.marker([lastUserLat, lastUserLon], { icon: pulseIcon, zIndexOffset: 1000 }).addTo(map);
+    map.setView([lastUserLat, lastUserLon], 14);
+    renderSpawns(); // apply distance filter now that we know where the user is
+  } else {
+    userMarker.setLatLng([lastUserLat, lastUserLon]);
+  }
+}
+
+function onPositionError(err) {
+  console.warn("Geolocation error:", err.code, err.message);
+  if (err.code === 1) {
+    showLocStatus("Location blocked — allow it for this site (and for your browser in macOS Location Services).");
+    return;
+  }
+  if (usingHighAccuracy) {
+    usingHighAccuracy = false;  // retry with network-based location
+    startLocationWatch();
+    return;
+  }
+  if (!userMarker) showLocStatus("Locating… (" + (err.message || "position unavailable") + ")");
+}
+
+function startLocationWatch() {
+  if (!navigator.geolocation) {
+    showLocStatus("Location not supported by this browser.");
+    return;
+  }
+  if (geoWatchId !== null) navigator.geolocation.clearWatch(geoWatchId);
+  geoWatchId = navigator.geolocation.watchPosition(onPosition, onPositionError, {
+    enableHighAccuracy: usingHighAccuracy,
+    timeout: 20000,
+    maximumAge: 30000
+  });
+}
+
 /* ---------------- MAIN UPDATE LOOP ---------------- */
 function updateMap() {
-  if (navigator.geolocation) {
-    navigator.geolocation.getCurrentPosition(
-      pos => {
-        lastUserLat = pos.coords.latitude;
-        lastUserLon = pos.coords.longitude;
-
-        if (!userMarker) {
-          userMarker = L.marker([lastUserLat, lastUserLon], { icon: pulseIcon }).addTo(map);
-          map.setView([lastUserLat, lastUserLon], 14);
-        } else {
-          userMarker.setLatLng([lastUserLat, lastUserLon]);
-        }
-
-        fetchSpawns(lastUserLat, lastUserLon);
-      },
-      err => {
-        console.warn("Geolocation error:", err);
-        fetchSpawns(null, null);
-      },
-      { enableHighAccuracy: true, timeout: 5000, maximumAge: 10000 }
-    );
-  } else {
-    console.warn("Geolocation not supported or unavailable.");
-    fetchSpawns(null, null);
-  }
+  fetchSpawns(lastUserLat, lastUserLon);
 }
 
 /* ---------------- INITIALIZE FILTER STATE & UI ---------------- */
@@ -921,6 +971,7 @@ initToggleUI();
 
 /* Loop: Check geolocation and data every 10 seconds. 
    (The fetchSpawns function will block actual HTTP requests if cache is fresh) */
+startLocationWatch();
 updateMap();
 setInterval(updateMap, 10000);
 
